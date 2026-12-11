@@ -20,6 +20,7 @@ import {
 	type ReadResourceResult,
 	ReadResourceResultSchema,
 	ResourceListChangedNotificationSchema,
+	type Tool,
 	ToolListChangedNotificationSchema,
 } from "@modelcontextprotocol/sdk/types.js"
 import {
@@ -868,6 +869,7 @@ export class McpHub {
 	 * so callers can distinguish an error from a genuinely empty list.
 	 */
 	private async fetchToolsList(serverName: string): Promise<McpTool[] | undefined> {
+		let cursor: string | undefined
 		try {
 			const connection = this.connections.find((conn) => conn.server.name === serverName)
 
@@ -884,9 +886,24 @@ export class McpHub {
 				return []
 			}
 
-			const response = await connection.client.request({ method: "tools/list" }, ListToolsResultSchema, {
-				timeout: resolveMcpServerTimeoutMs(connection.server.config),
-			})
+			const tools: Tool[] = []
+			const seenCursors = new Set<string>()
+			const timeout = resolveMcpServerTimeoutMs(connection.server.config)
+			do {
+				const page = await connection.client.request(
+					{ method: "tools/list", ...(cursor === undefined ? {} : { params: { cursor } }) },
+					ListToolsResultSchema,
+					{ timeout },
+				)
+				tools.push(...page.tools)
+				cursor = page.nextCursor
+				if (cursor !== undefined) {
+					if (seenCursors.has(cursor)) {
+						throw new Error("Server returned a repeated tools/list cursor")
+					}
+					seenCursors.add(cursor)
+				}
+			} while (cursor !== undefined)
 
 			// Get autoApprove settings
 			const settingsPath = await getMcpSettingsFilePathHelper(await this.getSettingsDirectoryPath())
@@ -895,14 +912,12 @@ export class McpHub {
 			const autoApproveConfig = config.mcpServers[serverName]?.autoApprove || []
 
 			// Mark tools as always allowed based on settings
-			const tools = (response?.tools || []).map((tool) => ({
+			return tools.map((tool) => ({
 				...tool,
 				autoApprove: autoApproveConfig.includes(tool.name),
 			}))
-
-			return tools
 		} catch (error) {
-			if (McpHub.isMethodNotFound(error)) {
+			if (cursor === undefined && McpHub.isMethodNotFound(error)) {
 				return []
 			}
 			const connection = this.connections.find((conn) => conn.server.name === serverName)
